@@ -47,6 +47,10 @@ bindkey -s ^g "claude-finder\n"
 bindkey -M viins -s '^g' 'claude-finder\n'
 bindkey -M vicmd -s '^g' 'claude-finder\n'
 
+# jardis-finder, same fallback on M-g
+bindkey -M viins -s '^[g' 'jardis-finder\n'
+bindkey -M vicmd -s '^[g' 'jardis-finder\n'
+
 catr() {
     tail -n "+$1" $3 | head -n "$(($2 - $1 + 1))"
 }

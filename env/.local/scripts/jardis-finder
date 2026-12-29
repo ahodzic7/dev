@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# jardis-finder — fzf picker for Jardis worker sessions (their own tmux server, -L jardis).
+# Lists every job in ~/.jardis/jobs, shows state + task, opens the worker in a popup.
+# Read-only on the job folders. JARDIS_ROOT and JARDIS_TMUX override for testing.
+
+set -u
+
+FZF="${FZF:-fzf}"
+ROOT="${JARDIS_ROOT:-$HOME/.jardis}"
+SOCK="${JARDIS_TMUX:-jardis}"
+JOBS="$ROOT/jobs"
+ID_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,60}$'   # same as jardis-worker; ids end up in commands
+SELF=$(printf '%q' "${BASH_SOURCE[0]}")
+
+jtmux() { tmux -L "$SOCK" "$@"; }
+alive() { jtmux has-session -t "=$1" 2>/dev/null; }
+
+build_rows() {
+    local live now dir id repo started state task age icon sort
+    live=$(jtmux list-sessions -F '#{session_name}' 2>/dev/null)
+    now=$(date +%s)
+    for dir in "$JOBS"/*/; do
+        id=$(basename "$dir")
+        [[ "$id" =~ $ID_RE && -f "$dir/job.json" ]] || continue
+
+        repo="" started="" state="" task=""
+        # shortcut: one jq per job per refresh; batch it if hundreds of jobs pile up
+        IFS=$'\t' read -r repo started < <(jq -r '[.repo // "?", .started // 0] | @tsv' "$dir/job.json" 2>/dev/null)
+        [[ "$started" =~ ^[0-9]+$ ]] || started=0
+        { read -r state < "$dir/state"; } 2>/dev/null
+        { IFS= read -r task < "$dir/task.md"; } 2>/dev/null
+        task=${task//[[:cntrl:]]/ }
+        [[ -z "$task" ]] && task="(no task)"
+        [[ -z "$state" ]] && state=starting
+
+        # an active state without a session means the worker was cut off
+        case "$state" in
+            starting|working|needs-input)
+                grep -qxF -- "$id" <<<"$live" || state=failed ;;
+        esac
+
+        case "$state" in
+            needs-input)      icon=$'\033[31m◆\033[0m'; sort=0 ;;   # red — needs you
+            starting|working) icon=$'\033[33m●\033[0m'; sort=1 ;;   # yellow — running
+            done)             icon=$'\033[32m○\033[0m'; sort=2 ;;   # green — finished
+            failed)           icon=$'\033[31m✗\033[0m'; sort=2 ;;
+            *)                icon=$'\033[90m○\033[0m'; sort=2 ;;   # stopped
+        esac
+
+        age=$(( now - started ))
+        if   (( started == 0 )); then age="?"
+        elif (( age < 3600 ));   then age="$(( age / 60 ))m"
+        elif (( age < 86400 ));  then age="$(( age / 3600 ))h"
+        else                          age="$(( age / 86400 ))d"
+        fi
+
+        printf '%d\t%d\t%s\t%s %-11s %-16.16s %4s  %s\n' \
+            "$sort" "$started" "$id" "$icon" "$state" "${repo:-?}" "$age" "$task"
+    done
+}
+
+# needs-input first, then working, then the rest; newest first. Output: id <tab> display
+list() { build_rows | sort -t$'\t' -k1,1n -k2,2nr | cut -f3-; }
+
+preview() {
+    if alive "$1"; then
+        # drop the blank bottom of the screen, then show the newest lines that fit
+        jtmux capture-pane -p -t "=$1:" 2>/dev/null |
+            awk '{ l[NR] = $0 } /[^[:space:]]/ { last = NR } END { for (i = 1; i <= last; i++) print l[i] }' |
+            tail -n "${FZF_PREVIEW_LINES:-40}"
+    else
+        cat "$JOBS/$1/result.md" 2>/dev/null || echo "(ended, no result)"
+    fi
+}
+
+# Show a live worker. Inside tmux: a popup, so keys go straight to the other server
+# and closing it lands you where you were. Detaching never ends the session.
+attach() {
+    local id=$1 prefix
+    # own key table for this session: M-g leaves, and the config's C-f/C-g root binds
+    # don't open pickers inside the worker (the keys reach claude instead)
+    jtmux bind-key -T jardis-view M-g detach-client
+    jtmux set-option -t "=$id:" key-table jardis-view
+    prefix=$(jtmux show-options -gv prefix)
+
+    if [[ -z "${TMUX:-}" ]]; then
+        exec tmux -L "$SOCK" attach-session -t "=$id"
+    fi
+    tmux display-popup -E -w 95% -h 95% \
+        -T " $id — M-g or $prefix d: back (worker keeps running) " \
+        "env -u TMUX tmux -L $(printf '%q' "$SOCK") attach-session -t =$id"
+}
+
+open_job() {
+    local id=$1 err
+    [[ "$id" =~ $ID_RE ]] || return 1
+    if ! alive "$id"; then
+        if ! err=$(jardis-worker _open "$id" 2>&1 </dev/null) || ! alive "$id"; then
+            {
+                echo "Cannot reopen $id: the installed jardis-worker is too old to reopen."
+                [[ -n "$err" ]] && echo "(it said: ${err%%$'\n'*})"
+                echo
+                cat "$JOBS/$id/result.md" 2>/dev/null || echo "(no result)"
+            } | ${JARDIS_PAGER:-less}
+            return
+        fi
+    fi
+    attach "$id"
+}
+
+case "${1:-}" in
+    --list)    list; exit ;;
+    --preview) preview "$2"; exit ;;
+    --open)    open_job "$2"; exit ;;
+esac
+
+rows=$(list)
+
+if [[ -z "$rows" ]]; then
+    echo "No Jardis workers found."
+    sleep 1.2
+    exit 0
+fi
+
+# reload-sync keeps the old list usable until the new one is ready
+selected=$(printf '%s\n' "$rows" | "$FZF" \
+    --ansi \
+    --delimiter='\t' \
+    --with-nth=2.. \
+    --track \
+    --header='Jardis workers — enter to open, esc to cancel' \
+    --bind "load:refresh-preview+reload-sync(sleep 2; $SELF --list)" \
+    --preview "$SELF --preview {1}" \
+    --preview-window=down,60%)
+
+[[ -z "$selected" ]] && exit 0
+
+id=$(printf '%s' "$selected" | cut -f1)
+[[ -z "$id" ]] && exit 0
+
+open_job "$id"
