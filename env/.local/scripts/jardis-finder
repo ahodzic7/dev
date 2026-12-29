@@ -62,6 +62,22 @@ build_rows() {
 # needs-input first, then working, then the rest; newest first. Output: id <tab> display
 list() { build_rows | sort -t$'\t' -k1,1n -k2,2nr | cut -f3-; }
 
+# Refreshes must not reorder: fzf keeps the cursor on a position, not on a job, so
+# enter would open the wrong worker. $1 remembers the order; new jobs are appended.
+stable_list() {
+    list | awk -F'\t' -v f="$1" '
+        BEGIN { while ((getline id < f) > 0) order[++n] = id }
+        { row[$1] = $0; ids[++m] = $1 }
+        END {
+            for (i = 1; i <= n; i++) {
+                id = order[i]; seen[id] = 1
+                print (id in row) ? row[id] : id "\t  (removed) " id
+            }
+            for (i = 1; i <= m; i++)
+                if (!(ids[i] in seen)) { print row[ids[i]]; print ids[i] >> f }
+        }'
+}
+
 preview() {
     if alive "$1"; then
         # drop the blank bottom of the screen, then show the newest lines that fit
@@ -109,12 +125,14 @@ open_job() {
 }
 
 case "${1:-}" in
-    --list)    list; exit ;;
+    --list)    stable_list "$2"; exit ;;
     --preview) preview "$2"; exit ;;
     --open)    open_job "$2"; exit ;;
 esac
 
-rows=$(list)
+order=$(mktemp) || exit 1
+trap 'rm -f "$order"' EXIT
+rows=$(stable_list "$order")
 
 if [[ -z "$rows" ]]; then
     echo "No Jardis workers found."
@@ -128,8 +146,9 @@ selected=$(printf '%s\n' "$rows" | "$FZF" \
     --delimiter='\t' \
     --with-nth=2.. \
     --track \
+    --no-sort \
     --header='Jardis workers — enter to open, esc to cancel' \
-    --bind "load:refresh-preview+reload-sync(sleep 2; $SELF --list)" \
+    --bind "load:refresh-preview+reload-sync(sleep 2; $SELF --list $(printf '%q' "$order"))" \
     --preview "$SELF --preview {1}" \
     --preview-window=down,60%)
 
@@ -137,5 +156,6 @@ selected=$(printf '%s\n' "$rows" | "$FZF" \
 
 id=$(printf '%s' "$selected" | cut -f1)
 [[ -z "$id" ]] && exit 0
+rm -f "$order"   # attach may exec, which skips the trap
 
 open_job "$id"

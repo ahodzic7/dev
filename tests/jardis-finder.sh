@@ -9,8 +9,8 @@ trap 'tmux -L "$JARDIS_TMUX" kill-server 2>/dev/null; rm -rf "$T"' EXIT
 fail=0
 check() { if [[ "$2" == *"$3"* ]]; then echo "ok   $1"; else echo "FAIL $1: $2"; fail=1; fi; }
 
-check "no jobs folder, no server" "$("$S" --list 2>&1)x" "x"
-[[ -z "$("$S" --list 2>&1)" ]] || fail=1
+check "no jobs folder, no server" "$("$S" --list "$T/order0" 2>&1)x" "x"
+[[ -z "$("$S" --list "$T/order0" 2>&1)" ]] || fail=1
 
 job() { # id state started task
     mkdir -p "$JARDIS_ROOT/jobs/$1"
@@ -31,7 +31,7 @@ tmux -L "$JARDIS_TMUX" -f /dev/null new-session -d -s busy 'echo LIVE-SCREEN; sl
 tmux -L "$JARDIS_TMUX" new-session -d -s asks 'sleep 60'
 sleep 0.5
 
-out=$("$S" --list 2>&1)
+out=$("$S" --list "$T/order" 2>&1)
 check "order" "$(cut -f1 <<<"$out" | tr '\n' ' ')" "asks busy cut new-done old-done half "
 check "cut off shows failed" "$(grep '^cut' <<<"$out")" "failed"
 check "state not written" "$(cat "$JARDIS_ROOT/jobs/cut/state")" "working"
@@ -40,6 +40,13 @@ check "half-written job" "$(grep '^half' <<<"$out")" "(no task)"
 check "live preview" "$("$S" --preview busy)" "LIVE-SCREEN"
 check "ended preview" "$("$S" --preview old-done)" "the answer"
 check "no result" "$("$S" --preview cut)" "(ended, no result)"
+
+echo needs-input > "$JARDIS_ROOT/jobs/old-done/state"; tmux -L "$JARDIS_TMUX" new-session -d -s old-done 'sleep 60'
+job later done $now "later task"
+out=$("$S" --list "$T/order")
+check "refresh keeps order, appends new" "$(cut -f1 <<<"$out" | tr '\n' ' ')" "asks busy cut new-done old-done half later "
+check "refresh updates state" "$(grep '^old-done' <<<"$out")" "needs-input"
+tmux -L "$JARDIS_TMUX" kill-session -t =old-done
 
 mkdir "$T/bin"; printf '#!/bin/sh\necho "error: usage" >&2; exit 1\n' > "$T/bin/jardis-worker"; chmod +x "$T/bin/jardis-worker"
 out=$(PATH="$T/bin:$PATH" "$S" --open old-done 2>&1)
